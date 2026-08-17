@@ -76,6 +76,9 @@ impl BackendClient {
             // EngineCore has no tokenizer, so stopping at EOS is this
             // frontend's job; TokenSpeed's scheduler stops at EOS itself.
             if client.runtime() != RuntimeType::TokenSpeed {
+                // The primary id must ride `_eos_token_id`, not just the stop
+                // set, or an EOS finish surfaces as a matched_stop token id.
+                client.adopt_tokenizer_eos(tokenizer);
                 fold_tokenizer_eos_backstop(request, tokenizer);
             }
         }

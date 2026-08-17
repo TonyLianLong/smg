@@ -12,7 +12,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 
 use crate::{
-    codec::{decode_msgpack, OpaqueValue},
+    codec::{decode_msgpack, deserialize_tolerant_seq, OpaqueValue, TrailingTolerant},
     error::{Error, Result},
     protocol::vllm::{
         logprobs::MaybeWireLogprobs,
@@ -96,6 +96,13 @@ pub struct EngineCoreOutput {
     /// Number of NaNs seen in logits. Values above zero indicate corruption.
     #[serde(default)]
     pub num_nans_in_logits: u32,
+    /// Multimodal hashes the engine's receiver cache missed, so the frontend
+    /// resends those inputs.
+    #[serde(default)]
+    pub mm_cache_miss_hashes: Option<Vec<String>>,
+    /// Updated sampling mask (untyped for now).
+    #[serde(default)]
+    pub new_sampling_mask: Option<OpaqueValue>,
 }
 
 impl EngineCoreOutput {
@@ -130,7 +137,7 @@ struct WireEngineCoreOutputs {
     #[serde(default)]
     engine_index: u32,
     /// Outputs grouped for this client in the current engine tick.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tolerant_seq")]
     outputs: Vec<EngineCoreOutput>,
     #[serde(default)]
     scheduler_stats: Option<Box<SchedulerStats>>,
@@ -339,7 +346,8 @@ impl<'de> Deserialize<'de> for EngineCoreOutputs {
     where
         D: Deserializer<'de>,
     {
-        WireEngineCoreOutputs::deserialize(deserializer)?
+        TrailingTolerant::<WireEngineCoreOutputs>::deserialize(deserializer)?
+            .0
             .try_into()
             .map_err(serde::de::Error::custom)
     }
@@ -364,7 +372,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{decode_msgpack, encode_msgpack};
+    use crate::codec::{decode_msgpack, decode_value, encode_msgpack};
 
     #[test]
     fn engine_core_outputs_roundtrip_finished_fields() {
@@ -458,6 +466,47 @@ mod tests {
         };
         let error = EngineCoreOutputs::try_from(wire).unwrap_err();
         assert!(error.to_string().contains("invalid wire shape"), "{error}");
+    }
+
+    /// The positional array a value encodes to.
+    fn wire_array<T: Serialize + std::fmt::Debug>(value: &T) -> Vec<rmpv::Value> {
+        match decode_value(&encode_msgpack(value).unwrap()).unwrap() {
+            rmpv::Value::Array(array) => array,
+            other => panic!("expected array, got {other:?}"),
+        }
+    }
+
+    fn encode_value(value: &rmpv::Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn decode_tolerates_wire_arrays_longer_than_the_struct() {
+        // A newer engine appends fields to both the envelope and each output;
+        // the elements this client knows must still decode.
+        let mut output = wire_array(&EngineCoreOutput {
+            request_id: "req-1".to_string(),
+            new_token_ids: vec![7],
+            mm_cache_miss_hashes: Some(vec!["hash-1".to_string()]),
+            ..Default::default()
+        });
+        output.push(rmpv::Value::from("appended by a newer engine"));
+
+        let mut envelope = wire_array(&WireEngineCoreOutputs::default());
+        envelope[1] = rmpv::Value::Array(vec![rmpv::Value::Array(output)]);
+        envelope.push(rmpv::Value::from(true));
+
+        let decoded = decode_engine_core_outputs(&[encode_value(&rmpv::Value::Array(envelope))])
+            .unwrap()
+            .into_request_batch()
+            .expect("request batch");
+        assert_eq!(decoded.outputs[0].new_token_ids, vec![7]);
+        assert_eq!(
+            decoded.outputs[0].mm_cache_miss_hashes,
+            Some(vec!["hash-1".to_string()])
+        );
     }
 
     #[test]
